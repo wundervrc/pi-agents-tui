@@ -1,0 +1,41 @@
+{
+  "name": "pi-agents-tui",
+  "version": "0.1.0",
+  "description": "Edit global and project AGENTS.md inside Pi's TUI with instant apply and per-session overrides.",
+  "license": "MIT",
+  "author": "wundervrc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wundervrc/pi-agents-tui.git"
+  },
+  "homepage": "https://github.com/wundervrc/pi-agents-tui#readme",
+  "bugs": {
+    "url": "https://github.com/wundervrc/pi-agents-tui/issues"
+  },
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "agents-md",
+    "tui",
+    "context"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "pi": {
+    "extensions": ["./src/index.ts"]
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}
