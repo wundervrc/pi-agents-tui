@@ -2,7 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { applyContextOverrides, parseOverrideState, type OverrideState } from "./context.ts";
+import {
+	applyContextOverrides,
+	CONTEXT_FILE_CANDIDATES,
+	parseOverrideState,
+	safeRealpath,
+	type OverrideState,
+} from "./context.ts";
 
 const ENTRY_TYPE = "agents-md-override";
 const STATUS_KEY = "agents-md";
@@ -15,14 +21,6 @@ const SUBCOMMANDS = [
 	{ value: "reset", label: "reset", description: "Clear session override (back to default)" },
 ];
 
-function safeRealpath(targetPath: string): string {
-	try {
-		return fs.realpathSync(targetPath);
-	} catch {
-		return path.resolve(targetPath);
-	}
-}
-
 function readIfExists(filePath: string): string | undefined {
 	try {
 		return fs.readFileSync(filePath, "utf-8");
@@ -31,13 +29,28 @@ function readIfExists(filePath: string): string | undefined {
 	}
 }
 
+function resolveContextTarget(dir: string): { path: string; exists: boolean } {
+	const realDir = safeRealpath(dir);
+	for (const name of CONTEXT_FILE_CANDIDATES) {
+		const candidate = path.join(realDir, name);
+		if (readIfExists(candidate) !== undefined) {
+			return { path: candidate, exists: true };
+		}
+	}
+	return { path: path.join(realDir, "AGENTS.md"), exists: false };
+}
+
 function normalizeLineEndings(text: string): string {
 	return text.replace(/\r\n/g, "\n");
 }
 
+function restoreLineEndings(text: string, useCrlf: boolean): string {
+	if (!useCrlf) return text;
+	return text.replace(/\r?\n/g, "\r\n");
+}
+
 export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 	const resolvedAgentDir = safeRealpath(getAgentDir());
-	const globalAgentsPath = path.join(resolvedAgentDir, "AGENTS.md");
 
 	let override: OverrideState = { mode: "default" };
 	const editedFiles = new Map<string, string | null>();
@@ -95,6 +108,7 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 	): Promise<void> {
 		const resolved = path.join(safeRealpath(path.dirname(filePath)), path.basename(filePath));
 		const existing = readIfExists(resolved);
+		const hadCrlf = existing !== undefined && existing.includes("\r\n");
 		const edited = await ctx.ui.editor(title, existing !== undefined ? normalizeLineEndings(existing) : "");
 
 		if (edited === undefined) {
@@ -108,30 +122,51 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 				return;
 			}
 			const remove = await ctx.ui.confirm("Empty AGENTS.md", `Remove ${resolved}?`);
-			if (remove) {
+			if (!remove) {
+				ctx.ui.notify("Cancelled", "info");
+				return;
+			}
+			try {
 				fs.unlinkSync(resolved);
 				editedFiles.set(resolved, null);
 				ctx.ui.notify(`Removed ${resolved} (applied for next turn)`, "info");
-				return;
+			} catch (err) {
+				ctx.ui.notify(`Failed to remove ${resolved}: ${err instanceof Error ? err.message : String(err)}`, "error");
 			}
+			return;
 		}
 
-		fs.mkdirSync(path.dirname(resolved), { recursive: true });
-		fs.writeFileSync(resolved, edited, "utf-8");
-		editedFiles.set(resolved, edited);
-		ctx.ui.notify(`Saved ${resolved} (applied for next turn)`, "info");
+		const toWrite = restoreLineEndings(edited, hadCrlf);
+		try {
+			fs.mkdirSync(path.dirname(resolved), { recursive: true });
+			fs.writeFileSync(resolved, toWrite, "utf-8");
+			editedFiles.set(resolved, edited);
+			ctx.ui.notify(`Saved ${resolved} (applied for next turn)`, "info");
+		} catch (err) {
+			ctx.ui.notify(`Failed to save ${resolved}: ${err instanceof Error ? err.message : String(err)}`, "error");
+		}
+	}
+
+	async function editGlobal(ctx: ExtensionCommandContext): Promise<void> {
+		const target = resolveContextTarget(resolvedAgentDir);
+		await editFileInTui(ctx, `Global context (${target.path})`, target.path);
+	}
+
+	async function editProject(ctx: ExtensionCommandContext): Promise<void> {
+		const target = resolveContextTarget(ctx.cwd);
+		await editFileInTui(ctx, `Project context (${target.path})`, target.path);
 	}
 
 	async function enableProjectOnly(ctx: ExtensionCommandContext): Promise<void> {
-		const projectPath = path.join(ctx.cwd, "AGENTS.md");
+		const target = resolveContextTarget(ctx.cwd);
 		setOverride({ mode: "project-only" }, ctx);
-		if (readIfExists(projectPath) === undefined) {
+		if (!target.exists) {
 			const createNow = await ctx.ui.confirm(
-				"No ./AGENTS.md found",
+				"No project AGENTS.md found",
 				"Global AGENTS.md is now skipped for this session. Create ./AGENTS.md now?",
 			);
 			if (createNow) {
-				await editFileInTui(ctx, `Project AGENTS.md (${projectPath})`, projectPath);
+				await editFileInTui(ctx, `Project context (${target.path})`, target.path);
 				return;
 			}
 		}
@@ -139,8 +174,9 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 	}
 
 	async function editSessionOverride(ctx: ExtensionCommandContext): Promise<void> {
+		const globalTarget = resolveContextTarget(resolvedAgentDir);
 		const rawPrefill =
-			override.mode === "custom" ? override.content : (readIfExists(globalAgentsPath) ?? "");
+			override.mode === "custom" ? override.content : (readIfExists(globalTarget.path) ?? "");
 		const edited = await ctx.ui.editor(
 			"Session AGENTS.md override (replaces global for this session)",
 			normalizeLineEndings(rawPrefill),
@@ -159,16 +195,17 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 	}
 
 	async function runMenu(ctx: ExtensionCommandContext): Promise<void> {
-		const projectPath = path.join(ctx.cwd, "AGENTS.md");
-		const globalTag = readIfExists(globalAgentsPath) !== undefined ? "exists" : "new";
-		const projectTag = readIfExists(projectPath) !== undefined ? "exists" : "new";
+		const globalTarget = resolveContextTarget(resolvedAgentDir);
+		const projectTarget = resolveContextTarget(ctx.cwd);
+		const globalLabel = globalTarget.exists ? path.basename(globalTarget.path) : "AGENTS.md, new";
+		const projectLabel = projectTarget.exists ? path.basename(projectTarget.path) : "AGENTS.md, new";
 
 		let modeLabel = "default (global + project)";
 		if (override.mode === "project-only") modeLabel = "project-only (global skipped)";
 		else if (override.mode === "custom") modeLabel = "custom session override";
 
-		const optGlobal = `Edit global AGENTS.md (${globalTag})`;
-		const optProject = `Edit project ./AGENTS.md (${projectTag})`;
+		const optGlobal = `Edit global (${globalLabel})`;
+		const optProject = `Edit project (${projectLabel})`;
 		const optProjectOnly = `${override.mode === "project-only" ? "✓ " : ""}Session: Use project AGENTS.md only (skip global)`;
 		const optSessionCustom = `${override.mode === "custom" ? "✓ " : ""}Session: ${override.mode === "custom" ? "Edit" : "Paste"} custom override (replaces global)`;
 		const optReset = "Clear session override (back to default)";
@@ -180,9 +217,9 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 		if (!choice) return;
 
 		if (choice === optGlobal) {
-			await editFileInTui(ctx, `Global AGENTS.md (${globalAgentsPath})`, globalAgentsPath);
+			await editGlobal(ctx);
 		} else if (choice === optProject) {
-			await editFileInTui(ctx, `Project AGENTS.md (${projectPath})`, projectPath);
+			await editProject(ctx);
 		} else if (choice === optProjectOnly) {
 			await enableProjectOnly(ctx);
 		} else if (choice === optSessionCustom) {
@@ -208,10 +245,9 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 
 			const sub = args.trim().toLowerCase();
 			if (sub === "global" || sub === "edit") {
-				await editFileInTui(ctx, `Global AGENTS.md (${globalAgentsPath})`, globalAgentsPath);
+				await editGlobal(ctx);
 			} else if (sub === "project") {
-				const projectPath = path.join(ctx.cwd, "AGENTS.md");
-				await editFileInTui(ctx, `Project AGENTS.md (${projectPath})`, projectPath);
+				await editProject(ctx);
 			} else if (sub === "project-only" || sub === "projectonly") {
 				await enableProjectOnly(ctx);
 			} else if (sub === "session" || sub === "override") {

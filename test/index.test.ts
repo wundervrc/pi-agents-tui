@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 import { applyContextOverrides, parseOverrideState, type ContextFile } from "../src/context.ts";
 
@@ -6,6 +9,7 @@ const AGENT_DIR = "/home/user/.pi/agent";
 const GLOBAL_PATH = `${AGENT_DIR}/AGENTS.md`;
 const GLOBAL_CLAUDE_PATH = `${AGENT_DIR}/CLAUDE.md`;
 const PROJECT_PATH = "/home/user/repo/AGENTS.md";
+const PROJECT_CLAUDE_PATH = "/home/user/repo/CLAUDE.md";
 
 describe("parseOverrideState", () => {
 	it("parses valid modes and rejects malformed payloads", () => {
@@ -48,19 +52,37 @@ describe("applyContextOverrides", () => {
 		]);
 	});
 
-	it("replaces global CLAUDE.md when global AGENTS.md is newly created", () => {
-		const claudeBase: ContextFile[] = [
-			{ path: GLOBAL_CLAUDE_PATH, content: "old claude rules" },
-			{ path: PROJECT_PATH, content: "project rules" },
-		];
-		const res = applyContextOverrides(claudeBase, {
-			resolvedAgentDir: AGENT_DIR,
-			editedFiles: new Map([[GLOBAL_PATH, "new global agents"]]),
-			override: { mode: "default" },
-		});
-		assert.deepEqual(res, [
+	it("replaces sibling CLAUDE.md when AGENTS.md is newly created in global or project dir", () => {
+		const globalRes = applyContextOverrides(
+			[
+				{ path: GLOBAL_CLAUDE_PATH, content: "old claude rules" },
+				{ path: PROJECT_PATH, content: "project rules" },
+			],
+			{
+				resolvedAgentDir: AGENT_DIR,
+				editedFiles: new Map([[GLOBAL_PATH, "new global agents"]]),
+				override: { mode: "default" },
+			},
+		);
+		assert.deepEqual(globalRes, [
 			{ path: GLOBAL_PATH, content: "new global agents" },
 			{ path: PROJECT_PATH, content: "project rules" },
+		]);
+
+		const projectRes = applyContextOverrides(
+			[
+				{ path: GLOBAL_PATH, content: "global rules" },
+				{ path: PROJECT_CLAUDE_PATH, content: "old project claude" },
+			],
+			{
+				resolvedAgentDir: AGENT_DIR,
+				editedFiles: new Map([[PROJECT_PATH, "new project agents"]]),
+				override: { mode: "default" },
+			},
+		);
+		assert.deepEqual(projectRes, [
+			{ path: GLOBAL_PATH, content: "global rules" },
+			{ path: PROJECT_PATH, content: "new project agents" },
 		]);
 	});
 
@@ -114,20 +136,69 @@ describe("applyContextOverrides", () => {
 		assert.deepEqual(res, [{ path: PROJECT_PATH, content: "project rules" }]);
 	});
 
-	it("matches paths case-insensitively on win32", () => {
+	it("matches Windows drive letters, backslashes and casing on win32", () => {
 		const winBase: ContextFile[] = [
-			{ path: "/HOME/USER/.PI/AGENT/AGENTS.MD", content: "global rules" },
-			{ path: "/home/user/repo/AGENTS.md", content: "project rules" },
+			{ path: "C:\\Users\\Dev\\.pi\\agent\\AGENTS.MD", content: "global rules" },
+			{ path: "C:\\Users\\Dev\\repo\\AGENTS.md", content: "project rules" },
 		];
-		const res = applyContextOverrides(winBase, {
-			resolvedAgentDir: "/home/user/.pi/agent",
-			editedFiles: new Map([["/home/user/.pi/agent/agents.md", "updated win global"]]),
+		const edited = applyContextOverrides(winBase, {
+			resolvedAgentDir: "c:\\users\\dev\\.pi\\agent",
+			editedFiles: new Map([["c:\\users\\dev\\.pi\\agent\\agents.md", "updated win global"]]),
 			override: { mode: "default" },
 			platform: "win32",
 		});
-		assert.deepEqual(res, [
-			{ path: "/HOME/USER/.PI/AGENT/AGENTS.MD", content: "updated win global" },
-			{ path: "/home/user/repo/AGENTS.md", content: "project rules" },
+		assert.deepEqual(edited, [
+			{ path: "C:\\Users\\Dev\\.pi\\agent\\AGENTS.MD", content: "updated win global" },
+			{ path: "C:\\Users\\Dev\\repo\\AGENTS.md", content: "project rules" },
 		]);
+
+		const projectOnly = applyContextOverrides(winBase, {
+			resolvedAgentDir: "c:\\users\\dev\\.pi\\agent",
+			editedFiles: new Map(),
+			override: { mode: "project-only" },
+			platform: "win32",
+		});
+		assert.deepEqual(projectOnly, [{ path: "C:\\Users\\Dev\\repo\\AGENTS.md", content: "project rules" }]);
+	});
+
+	it("matches symlinked agent directory paths without duplicating or leaking global context", (t) => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agents-tui-symlink-"));
+		t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+		const realAgentDir = path.join(tmpRoot, "real-agent");
+		const linkedAgentDir = path.join(tmpRoot, "link-agent");
+		fs.mkdirSync(realAgentDir);
+		try {
+			fs.symlinkSync(realAgentDir, linkedAgentDir, "junction");
+		} catch {
+			t.skip("symlinks unavailable in this environment");
+			return;
+		}
+
+		const realGlobal = path.join(realAgentDir, "AGENTS.md");
+		const linkedGlobal = path.join(linkedAgentDir, "AGENTS.md");
+		fs.writeFileSync(realGlobal, "old global", "utf-8");
+
+		const piFiles: ContextFile[] = [
+			{ path: linkedGlobal, content: "old global" },
+			{ path: PROJECT_PATH, content: "project rules" },
+		];
+
+		const edited = applyContextOverrides(piFiles, {
+			resolvedAgentDir: realAgentDir,
+			editedFiles: new Map([[realGlobal, "new global"]]),
+			override: { mode: "default" },
+		});
+		assert.deepEqual(edited, [
+			{ path: linkedGlobal, content: "new global" },
+			{ path: PROJECT_PATH, content: "project rules" },
+		]);
+
+		const projectOnly = applyContextOverrides(piFiles, {
+			resolvedAgentDir: realAgentDir,
+			editedFiles: new Map(),
+			override: { mode: "project-only" },
+		});
+		assert.deepEqual(projectOnly, [{ path: PROJECT_PATH, content: "project rules" }]);
 	});
 });
