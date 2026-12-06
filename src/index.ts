@@ -15,6 +15,14 @@ const SUBCOMMANDS = [
 	{ value: "reset", label: "reset", description: "Clear session override (back to default)" },
 ];
 
+function safeRealpath(targetPath: string): string {
+	try {
+		return fs.realpathSync(targetPath);
+	} catch {
+		return path.resolve(targetPath);
+	}
+}
+
 function readIfExists(filePath: string): string | undefined {
 	try {
 		return fs.readFileSync(filePath, "utf-8");
@@ -23,8 +31,12 @@ function readIfExists(filePath: string): string | undefined {
 	}
 }
 
+function normalizeLineEndings(text: string): string {
+	return text.replace(/\r\n/g, "\n");
+}
+
 export default function agentsMdTuiExtension(pi: ExtensionAPI) {
-	const resolvedAgentDir = path.resolve(getAgentDir());
+	const resolvedAgentDir = safeRealpath(getAgentDir());
 	const globalAgentsPath = path.join(resolvedAgentDir, "AGENTS.md");
 
 	let override: OverrideState = { mode: "default" };
@@ -81,16 +93,20 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 		title: string,
 		filePath: string,
 	): Promise<void> {
-		const resolved = path.resolve(filePath);
+		const resolved = path.join(safeRealpath(path.dirname(filePath)), path.basename(filePath));
 		const existing = readIfExists(resolved);
-		const edited = await ctx.ui.editor(title, existing ?? "");
+		const edited = await ctx.ui.editor(title, existing !== undefined ? normalizeLineEndings(existing) : "");
 
 		if (edited === undefined) {
 			ctx.ui.notify("Cancelled", "info");
 			return;
 		}
 
-		if (edited.trim() === "" && existing !== undefined) {
+		if (edited.trim() === "") {
+			if (existing === undefined) {
+				ctx.ui.notify("Empty content, nothing saved", "info");
+				return;
+			}
 			const remove = await ctx.ui.confirm("Empty AGENTS.md", `Remove ${resolved}?`);
 			if (remove) {
 				fs.unlinkSync(resolved);
@@ -123,11 +139,11 @@ export default function agentsMdTuiExtension(pi: ExtensionAPI) {
 	}
 
 	async function editSessionOverride(ctx: ExtensionCommandContext): Promise<void> {
-		const prefill =
+		const rawPrefill =
 			override.mode === "custom" ? override.content : (readIfExists(globalAgentsPath) ?? "");
 		const edited = await ctx.ui.editor(
 			"Session AGENTS.md override (replaces global for this session)",
-			prefill,
+			normalizeLineEndings(rawPrefill),
 		);
 		if (edited === undefined) {
 			ctx.ui.notify("Cancelled", "info");

@@ -4,6 +4,7 @@ import { applyContextOverrides, parseOverrideState, type ContextFile } from "../
 
 const AGENT_DIR = "/home/user/.pi/agent";
 const GLOBAL_PATH = `${AGENT_DIR}/AGENTS.md`;
+const GLOBAL_CLAUDE_PATH = `${AGENT_DIR}/CLAUDE.md`;
 const PROJECT_PATH = "/home/user/repo/AGENTS.md";
 
 describe("parseOverrideState", () => {
@@ -47,6 +48,22 @@ describe("applyContextOverrides", () => {
 		]);
 	});
 
+	it("replaces global CLAUDE.md when global AGENTS.md is newly created", () => {
+		const claudeBase: ContextFile[] = [
+			{ path: GLOBAL_CLAUDE_PATH, content: "old claude rules" },
+			{ path: PROJECT_PATH, content: "project rules" },
+		];
+		const res = applyContextOverrides(claudeBase, {
+			resolvedAgentDir: AGENT_DIR,
+			editedFiles: new Map([[GLOBAL_PATH, "new global agents"]]),
+			override: { mode: "default" },
+		});
+		assert.deepEqual(res, [
+			{ path: GLOBAL_PATH, content: "new global agents" },
+			{ path: PROJECT_PATH, content: "project rules" },
+		]);
+	});
+
 	it("prepends newly created global AGENTS.md and removes deleted files", () => {
 		const projectOnlyBase: ContextFile[] = [{ path: PROJECT_PATH, content: "project rules" }];
 		const added = applyContextOverrides(projectOnlyBase, {
@@ -67,13 +84,13 @@ describe("applyContextOverrides", () => {
 		assert.deepEqual(removed, [{ path: GLOBAL_PATH, content: "global rules" }]);
 	});
 
-	it("skips global AGENTS.md in project-only mode while keeping project files", () => {
+	it("skips global AGENTS.md in project-only mode while keeping edited project files", () => {
 		const res = applyContextOverrides(base, {
 			resolvedAgentDir: AGENT_DIR,
-			editedFiles: new Map(),
+			editedFiles: new Map([[PROJECT_PATH, "updated project rules"]]),
 			override: { mode: "project-only" },
 		});
-		assert.deepEqual(res, [{ path: PROJECT_PATH, content: "project rules" }]);
+		assert.deepEqual(res, [{ path: PROJECT_PATH, content: "updated project rules" }]);
 	});
 
 	it("replaces global AGENTS.md with custom session override", () => {
@@ -95,5 +112,22 @@ describe("applyContextOverrides", () => {
 			override: { mode: "custom", content: "   \n  " },
 		});
 		assert.deepEqual(res, [{ path: PROJECT_PATH, content: "project rules" }]);
+	});
+
+	it("matches paths case-insensitively on win32", () => {
+		const winBase: ContextFile[] = [
+			{ path: "/HOME/USER/.PI/AGENT/AGENTS.MD", content: "global rules" },
+			{ path: "/home/user/repo/AGENTS.md", content: "project rules" },
+		];
+		const res = applyContextOverrides(winBase, {
+			resolvedAgentDir: "/home/user/.pi/agent",
+			editedFiles: new Map([["/home/user/.pi/agent/agents.md", "updated win global"]]),
+			override: { mode: "default" },
+			platform: "win32",
+		});
+		assert.deepEqual(res, [
+			{ path: "/HOME/USER/.PI/AGENT/AGENTS.MD", content: "updated win global" },
+			{ path: "/home/user/repo/AGENTS.md", content: "project rules" },
+		]);
 	});
 });
